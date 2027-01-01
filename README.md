@@ -11,7 +11,7 @@
 - **确认/自检轮**：有实质产出、或有实质工具调用失败过的 `completed` 都需要先过一轮自检复核；`blocked` 与 `need_user_input` 也**不再直接放行**，同样要先经过一轮复核（核实阻塞是否真实 / 是否确实必须由用户决定）后二次申报才接受。同一助手消息内连续申报不能绕过。通过校验后又出现新的实质产出，旧验收自动失效并重新要求自检。
 - **元数据优先的进展判定**：只把**成功且被判定为实质工具**的调用算进展。判定顺序：配置 `readOnlyTools`（非产出）/ `productiveTools`（产出）→ `ToolDefinition` 上的副作用元数据（`mutates` / `sideEffects` / `destructive` / `readOnly` / `readOnlyHint` / `annotations.readOnlyHint` / `annotations.destructiveHint`）→ 内置已知执行类工具（`write`、`edit`、`apply_patch`、`pwsh`、`bash`、`subagent`、`cua` 等）→ **其余未知工具默认非产出**（包括新增的只读 MCP 工具）。失败调用永不算进展。
 - **无进展保护**：连续 `stallLimit`（默认 3）次停止且期间没有任何实质产出时，先发「无进展警告」要求动手或申报完成，再不行就暂停自动续跑。
-- **硬刹车**：每回合自动续跑次数上限 `maxContinuations`（默认 60，`0` 关闭），以及墙钟时间上限 `maxMinutes`（默认 **120 分钟**，`0` 关闭）。时间上限不仅在回合结束时检查，也在每条助手消息与每个工具结果后被检查——超时会调用 `agent.cancel({kind:"hook"})` 直接中止仍在循环调工具的运行中回合，不依赖模型主动停下。续跑次数与回合开始时间在热重载/恢复时从日志重建（`turn/start` 的 `time` 与 `source.kind="persistent-mode"` 的 notice 消息），不会因重载清零。
+- **硬刹车**：每回合自动续跑次数上限 `maxContinuations`（默认 60，`0` 关闭），以及墙钟时间上限 `maxMinutes`（默认 **120 分钟**，`0` 关闭）。时间上限不仅在回合结束时检查，也在每条助手消息与每个工具结果后被检查：工具结果到达时若已超时，会先注入一条「时间上限已到，收尾汇报」提醒（`persistent-mode` notice），让模型停止工具调用、用文字向用户总结已完成与剩余事项；只有模型无视提醒继续发起工具调用/工具结果时才调用 `agent.cancel({kind:"hook"})` 强制中止，且取消幂等只触发一次。到期时若正好是普通文字回答则让它自然结束。续跑次数与回合开始时间在热重载/恢复时从日志重建（`turn/start` 的 `time` 与 `source.kind="persistent-mode"` 的 notice 消息），不会因重载清零。
 - **不设 token 预算**：不会按 token 数截断；只使用当前模型和套餐自身的额度，另由上面的配置提供轮次/时间保护。
 - **不污染默认档位**：选择「持久」只写入当前会话；不会改动新会话默认模型或默认档位。在面板里关闭持久模式时，会恢复开启前记住的推理档位（按会话存于浏览器 localStorage），记不起来时才回退到该模型默认档位（不再硬编码偏好 `high`）。
 - **状态可恢复**：完成/自检/进展/已观测动作以会话日志为事实来源，重载或恢复时重放当前回合 durable 事件重建状态。重建失败时保守降级：本回合不再自动续跑，且下一次 `completed` 强制要求至少一轮自检。
@@ -79,12 +79,18 @@ npm test
 - 真实持久子代理验证（早前版本）：`write` 成功后首次 `persistent_finish` 进入 `audit_required`、复检后二次申报 `accepted`；自动续跑通知以 `source.kind="persistent-mode", form="notice"` 写入会话日志并真实唤醒下一步；回合可正常折叠。
 - v2.0.0 改动后已通过全部单元/冒烟测试并热重载；现场以带 `evidence` 的 `persistent_finish` 走审计流程验证。
 
+## 真实超时取消集成验证（2027-01-02，DSH 0.4.1-alpha.2）
+
+- 临时将配置 `maxMinutes` 调为 0.05（3 秒）后，以 `reasoning_effort: "persistent"` 启动两个真实子代理：一个执行 6 秒 pwsh 命令，一个持续循环执行 2 秒命令。两份会话日志的 `turn/end` 均为 `{"reason":{"kind":"aborted","reason":{"kind":"hook","reason":"persistent-mode: maxMinutes limit reached"}}}`，证明 `agent.cancel({kind:"hook"})` 在真实 DSH 中能中止运行中的持久回合。验证后已把配置恢复为默认 120 并重载。
+- 另：在本会话持久模式下临时 3 秒上限也曾真实中断了本会话的助手消息/工具调用（`tool call aborted before dispatch`），同样验证了回合内刹车路径。
+
 ## 更新记录
 
 - 2027-01-02 v1.0.0：初始版本：持久档位、同轮续跑、`persistent_finish`、自检轮、默认档位保护。
 - 2027-01-02 v1.1.0：无进展计数只认成功的实质 `tools/result`，失败调用不再重置计数或绕过自检。
 - 2027-01-02 v1.2.0：从会话日志重建状态；accepted 后新产出自动失效并要求重新自检。
 - 2027-01-02 v1.3.0：自动续跑改为 `persistent-mode` notice 上下文，修复回合被钉死展开的问题。
+- 2027-01-02 v2.3.0：时间刹车到点后先请求一次收尾汇报（模型可用文字向用户总结再结束），只有继续调工具/无视提醒才 `agent.cancel({kind:"hook"})` 硬中止，取消幂等；修复关闭持久模式时模型无 `defaultEffort` 却选了列表最后一个档位的问题——现在省略档位、回退提供方默认（补客户端测试）；补真实 DSH 超时取消集成验证记录。
 - 2027-01-02 v2.2.0：失败过的实质工具尝试也触发 `completed` 自检复核（不再因最终没成功动作而跳过校验）；`maxMinutes` 增加回合内强制刹车（在助手消息与工具结果后检查，超时用 `agent.cancel` 中止运行中的回合）；补对应回归测试与文档。
 - 2027-01-02 v2.1.0：修复 `actionTarget` 对字符串参数返回空、`tool/ptc-dispatch` 回放未解析 JSON 字符串 arguments 导致 target 丢失的问题（补回放测试）；`maxMinutes` 默认改为 120 分钟并可从日志恢复 `continuations` 与回合开始时间；新增 `effortPriority` 配置；把 `tests/live-e2e-v2.txt` 纳入仓库。
 - 2027-01-02 v2.0.0：元数据优先的进展判定（未知默认非产出 + 可配置覆盖）；`completed` 证据绑定；`blocked` / `need_user_input` 复核轮；每回合续跑次数/时间硬刹车；按适配器顺序选最高档；关闭持久模式恢复开启前原档位；优先读结构化 `meta.phase`；重建失败保守降级；新增 CI 与扩展测试。

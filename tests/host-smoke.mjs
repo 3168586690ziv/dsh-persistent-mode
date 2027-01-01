@@ -452,7 +452,7 @@ hFail.fire("session/event", sessionFail, { type: "assistant/message" })
 const failClaim2 = await hFail.tools.get("persistent_finish").execute({ status: "completed", summary: "wrote", verification: "confirmed nothing was actually changed" }, { agent: mainFail.agent })
 assert.equal(failClaim2.phase, "accepted")
 
-// --- 15h. wall-clock brake acts mid-turn: cancels a looping agent without waiting for turn end ---
+// --- 15h. wall-clock brake acts mid-turn: graceful wrap-up, hard cancel only if model keeps calling tools ---
 const hMid = await createHarness({ auditRounds: 1, stallLimit: 0, maxMinutes: 0.0001, maxContinuations: 0 }) // ~6ms
 const sessionMid = { id: "mid1" }
 const mainMid = makeAgent("mid1", sessionMid)
@@ -461,12 +461,14 @@ mainMid.agent.cancel = cause => { cancels.push(cause) }
 hMid.agents.set("mid1", mainMid.agent)
 hMid.fire("session/event", sessionMid, { type: "turn/start", data: { turn: 1 } })
 await new Promise(resolve => setTimeout(resolve, 25))
-hMid.fire("session/event", sessionMid, { type: "assistant/message" })
+hMid.fire("session/event", sessionMid, { type: "assistant/message", data: { message: { content: [{ type: "tool-call" }] } } })
 assert.equal(cancels.length, 1)
 assert.equal(cancels[0].kind, "hook")
 assert.match(cancels[0].reason, /maxMinutes/)
-hMid.fire("session/event", sessionMid, { type: "assistant/message" })
+hMid.fire("session/event", sessionMid, { type: "assistant/message", data: { message: { content: [{ type: "tool-call" }] } } })
 assert.equal(cancels.length, 1) // cancel only once
+
+// At expiry on a tool result: ask for a wrap-up summary first (no immediate cancel)
 const hMid2 = await createHarness({ auditRounds: 1, stallLimit: 0, maxMinutes: 0.0001, maxContinuations: 0 })
 const sessionMid2 = { id: "mid2" }
 const mainMid2 = makeAgent("mid2", sessionMid2)
@@ -476,7 +478,46 @@ hMid2.agents.set("mid2", mainMid2.agent)
 hMid2.fire("session/event", sessionMid2, { type: "turn/start", data: { turn: 1 } })
 await new Promise(resolve => setTimeout(resolve, 25))
 hMid2.fire("tools/result", { name: "write", agent: mainMid2.agent, arguments: { file_path: "y.txt" } }, { isError: false })
-assert.equal(cancels2.length, 1) // tool-result path also enforces the brake
+assert.equal(cancels2.length, 0) // not cancelled immediately; wrap-up requested instead
+assert.equal(mainMid2.steered.length, 1)
+assert.match(mainMid2.steered[0].content[0].text, /时间上限已到/)
+assert.equal(mainMid2.steered[0].source.kind, "persistent-mode")
+hMid2.fire("session/event", sessionMid2, { type: "assistant/message", data: { message: { content: [{ type: "text", text: "summary for user" }] } } })
+assert.equal(cancels2.length, 0) // model honored wrap-up with a text answer; no hard cancel
+await hMid2.fireAsync("agent/turn-stopping", { agent: mainMid2.agent, turn: 1, signal: { aborted: false } })
+assert.equal(mainMid2.steered.length, 1) // no extra auto-continue after wrap-up
+
+// If the model ignores the wrap-up and emits tool calls anyway -> hard cancel
+const hMid3 = await createHarness({ auditRounds: 1, stallLimit: 0, maxMinutes: 0.0001, maxContinuations: 0 })
+const sessionMid3 = { id: "mid3" }
+const mainMid3 = makeAgent("mid3", sessionMid3)
+const cancels3 = []
+mainMid3.agent.cancel = cause => { cancels3.push(cause) }
+hMid3.agents.set("mid3", mainMid3.agent)
+hMid3.fire("session/event", sessionMid3, { type: "turn/start", data: { turn: 1 } })
+await new Promise(resolve => setTimeout(resolve, 25))
+hMid3.fire("tools/result", { name: "write", agent: mainMid3.agent, arguments: { file_path: "z.txt" } }, { isError: false })
+assert.equal(cancels3.length, 0)
+assert.equal(mainMid3.steered.length, 1)
+hMid3.fire("session/event", sessionMid3, { type: "assistant/message", data: { message: { content: [{ type: "tool-call" }] } } })
+assert.equal(cancels3.length, 1) // ignored wrap-up -> hook cancel
+assert.equal(cancels3[0].kind, "hook")
+assert.match(cancels3[0].reason, /maxMinutes/)
+
+// Expiry on a plain text answer: let it conclude the turn without cancelling or steering
+const hMid4 = await createHarness({ auditRounds: 1, stallLimit: 0, maxMinutes: 0.0001, maxContinuations: 0 })
+const sessionMid4 = { id: "mid4" }
+const mainMid4 = makeAgent("mid4", sessionMid4)
+const cancels4 = []
+mainMid4.agent.cancel = cause => { cancels4.push(cause) }
+hMid4.agents.set("mid4", mainMid4.agent)
+hMid4.fire("session/event", sessionMid4, { type: "turn/start", data: { turn: 1 } })
+await new Promise(resolve => setTimeout(resolve, 25))
+hMid4.fire("session/event", sessionMid4, { type: "assistant/message", data: { message: { content: [{ type: "text", text: "final answer" }] } } })
+assert.equal(cancels4.length, 0)
+assert.equal(mainMid4.steered.length, 0)
+await hMid4.fireAsync("agent/turn-stopping", { agent: mainMid4.agent, turn: 1, signal: { aborted: false } })
+assert.equal(mainMid4.steered.length, 0)
 
 // --- 16. rebuild failure fails safe: no auto-continue, completed still audited ---
 const hF = await createHarness({ auditRounds: 1, stallLimit: 3 })

@@ -209,6 +209,8 @@ function createState() {
     workAtLastStop: 0,
     stallCount: 0,
     lastPhase: 'idle',
+    brakePending: false,
+    brakeCancelled: false,
     calls: {},
     rebuildFailed: false,
   }
@@ -232,6 +234,8 @@ function resetTurn(state, turn) {
   state.workAtLastStop = 0
   state.stallCount = 0
   state.lastPhase = 'idle'
+  state.brakePending = false
+  state.brakeCancelled = false
   state.calls = {}
 }
 
@@ -358,6 +362,7 @@ const PHASE_SUMMARIES = {
   'auto-continue': '持久模式：自动续跑',
   'no-progress-warning': '持久模式：无进展警告',
   'closing-confirmation': '持久模式：收尾确认',
+  'max-minutes': '持久模式：时间上限已到，收尾汇报',
 }
 
 export async function apply(ctx, config = {}) {
@@ -402,22 +407,63 @@ export async function apply(ctx, config = {}) {
    * checked on every assistant message and tool result. Exceeding it cancels
    * the running turn with a hook cause.
    */
-  const enforceTimeBrake = (agent) => {
-    if (maxMinutes <= 0) return
-    const state = stateFor(agent)
-    if (state.accepted === true || state.rebuildFailed === true || state.stalledOut === true) return
-    let selection
-    try { selection = agent.model?.current?.() } catch { selection = undefined }
-    if (!isPersistentSelection(selection)) return
-    if (Date.now() - state.turnStartedAt < maxMinutes * 60000) return
+  const cancelForTimeLimit = (agent, state) => {
+    if (state.brakeCancelled === true) return
+    state.brakeCancelled = true
     state.stalledOut = true
     state.lastPhase = 'max-minutes'
-    ctx.logger.warn('persistent-mode: cancelling agent "%s": maxMinutes=%s reached mid-turn', String(agent.id), String(maxMinutes))
+    ctx.logger.warn('persistent-mode: cancelling agent "%s": maxMinutes=%s limit exceeded and wrap-up was not honored', String(agent.id), String(maxMinutes))
     try {
       if (typeof agent.cancel === 'function') agent.cancel({ kind: 'hook', reason: 'persistent-mode: maxMinutes limit reached' })
     } catch (error) {
       ctx.logger.warn('persistent-mode: could not cancel agent "%s": %s', String(agent.id), error instanceof Error ? error.message : String(error))
     }
+  }
+
+  /**
+   * Wall-clock hard brake enforced inside the turn. At expiry:
+   * - a normal assistant answer (no tool calls) is allowed to conclude the turn;
+   * - a tool result triggers ONE wrap-up notice asking the model to stop tools
+   *   and summarize progress/remaining work for the user;
+   * - if the model then still emits tool calls or more tool results, the turn
+   *   is cancelled hard with a hook cause. If expiry coincides with a model
+   *   message that carries tool calls, it is cancelled immediately.
+   */
+  const enforceTimeBrake = (agent, hasToolCalls = false, fromToolResult = false) => {
+    if (maxMinutes <= 0) return
+    const state = stateFor(agent)
+    if (state.accepted === true || state.rebuildFailed === true) return
+    let selection
+    try { selection = agent.model?.current?.() } catch { selection = undefined }
+    if (!isPersistentSelection(selection)) return
+    const elapsed = Date.now() - state.turnStartedAt
+    const expired = state.brakePending === true || elapsed >= maxMinutes * 60000
+    if (!expired) return
+    if (state.brakePending === true) {
+      if (hasToolCalls === true || fromToolResult === true) cancelForTimeLimit(agent, state)
+      return
+    }
+    if (hasToolCalls === true) {
+      cancelForTimeLimit(agent, state)
+      return
+    }
+    if (fromToolResult === true) {
+      state.brakePending = true
+      state.stalledOut = true
+      state.lastPhase = 'max-minutes'
+      ctx.logger.warn('persistent-mode: maxMinutes=%s reached mid-turn for agent "%s"; requesting wrap-up summary', String(maxMinutes), String(agent.id))
+      try {
+        agent.steer(createAutoMessage(BRAKE_WRAPUP_PROMPT, PHASE_SUMMARIES['max-minutes']))
+      } catch (error) {
+        ctx.logger.warn('persistent-mode: could not steer wrap-up for agent "%s": %s', String(agent.id), error instanceof Error ? error.message : String(error))
+        cancelForTimeLimit(agent, state)
+      }
+      return
+    }
+    // Expiry observed on a plain text answer: let it conclude the turn, no more steering.
+    state.stalledOut = true
+    state.lastPhase = 'max-minutes'
+    ctx.logger.warn('persistent-mode: maxMinutes=%s reached for agent "%s"; letting the current answer conclude', String(maxMinutes), String(agent.id))
   }
 
   // Rebuild per-turn state from durable session events after reload/HMR/resume.
@@ -520,6 +566,14 @@ export async function apply(ctx, config = {}) {
     '- 若确实受阻或必须由用户决定：调用 persistent_finish 申报 blocked 或 need_user_input（同样需要复核确认）。',
     '',
     '在完成上述申报之前，回合不会被放行。',
+  ].join('\n')
+
+  const BRAKE_WRAPUP_PROMPT = [
+    '[持久模式 · 时间上限已到]',
+    '',
+    '本回合已达到配置的墙钟时间上限。请立刻停止继续调用工具或扩大工作范围。',
+    '请用简洁的中文向用户汇报：目前已完成的内容、实际验证过的结果、尚未完成或阻塞的事项，以及若要继续需要做什么；不要调用 persistent_finish(status="completed")，也不要声称全部完成。',
+    '现在只输出这段总结并结束回合；如果继续调用工具，系统会强制中止本回合。',
   ].join('\n')
 
   const AUDIT_GUIDANCE = '自检轮已开始：请对刚才的完成声明做独立挑刺审查。重新对照用户原始目标逐条核对，实际复跑测试/构建或检查产物，主动找反例、遗漏、边界情况与风险；发现问题就修复并重测。自检完成后再次调用 persistent_finish(status="completed", ...)，并附上能对上本轮实际成功动作的 evidence 数组 确认收尾；如果发现问题尚未解决则继续工作，暂不要再次申报 completed。'
@@ -633,7 +687,9 @@ export async function apply(ctx, config = {}) {
       if (typeof event.time === 'number') state.turnStartedAt = event.time
     } else if (event.type === 'assistant/message') {
       state.assistantMessages += 1
-      enforceTimeBrake(agent)
+      const content = event.data?.message?.content
+      const hasToolCalls = Array.isArray(content) && content.some(block => block !== null && typeof block === 'object' && block.type === 'tool-call')
+      enforceTimeBrake(agent, hasToolCalls, false)
     }
   })
 
@@ -644,7 +700,7 @@ export async function apply(ctx, config = {}) {
     if (typeof name !== 'string') return
     const state = stateFor(agent)
     recordToolResult(state, name, exec?.arguments, result?.isError === true, isProgressTool(agent, name))
-    enforceTimeBrake(agent)
+    enforceTimeBrake(agent, false, true)
   })
 
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
@@ -663,6 +719,7 @@ export async function apply(ctx, config = {}) {
       ctx.logger.warn('persistent-mode: auto-continuation skipped for agent "%s" because turn state recovery failed', String(agent.id))
       return
     }
+    if (state.stalledOut === true) return
     const progressed = state.productiveWorkCount > state.workAtLastStop
     state.workAtLastStop = state.productiveWorkCount
     if (progressed) state.stallCount = 0

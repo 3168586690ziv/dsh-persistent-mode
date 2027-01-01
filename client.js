@@ -153,12 +153,7 @@ window.__ModuleLoader__.load({
       const efforts = reasoning !== undefined && Array.isArray(reasoning.efforts) ? reasoning.efforts : []
       const def = reasoning !== undefined ? reasoning.defaultEffort : undefined
       if (typeof def === 'string' && def !== PERSISTENT && efforts.some(e => e.id === def)) return def
-      for (let i = efforts.length - 1; i >= 0; i--) {
-        const effort = efforts[i]
-        if (effort === null || typeof effort !== 'object' || typeof effort.id !== 'string') continue
-        if (effort.id === PERSISTENT || effort.id === 'default' || effort.id === 'off' || effort.id === 'none') continue
-        return effort.id
-      }
+      // No advertised default effort -> omit the effort and let the provider default apply.
       return undefined
     }
 

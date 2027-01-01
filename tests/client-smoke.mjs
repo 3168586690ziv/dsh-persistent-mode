@@ -69,9 +69,10 @@ globalThis.localStorage = {
 const selections = []
 const modelEntry = { id: 'm', name: 'M', reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }, { id: 'max' }, { id: 'persistent', name: '持久' }], defaultEffort: 'low' } }
 let currentSelection = { provider: 'p', model: 'm', reasoningEffort: 'max' }
+let modelOverride = null
 const fakeDirectory = {
   async load() { return fakeDirectory.store.getSnapshot() },
-  store: { getSnapshot: () => ({ current: currentSelection, groups: [{ id: "p", models: [modelEntry] }] }) },
+  store: { getSnapshot: () => ({ current: currentSelection, groups: [{ id: "p", models: [modelOverride ?? modelEntry] }] }) },
   async select(selection) { selections.push(selection); currentSelection = selection; return { ok: true, value: undefined } },
 }
 ctx.modelDirectories = { directoryFor: () => fakeDirectory }
@@ -91,4 +92,10 @@ store.set('dsh-persistent-mode:previous-effort:s1', JSON.stringify({ provider: '
 currentSelection = { provider: 'p', model: 'm', reasoningEffort: 'persistent' }
 await setPersistent(false)
 assert.equal(selections[3].reasoningEffort, 'low')
+// Without defaultEffort, disabling omits reasoningEffort so the provider default applies
+modelOverride = { id: 'm', name: 'M', reasoning: { efforts: [{ id: 'high' }, { id: 'max' }, { id: 'persistent', name: '持久' }] } }
+store.clear()
+currentSelection = { provider: 'p', model: 'm', reasoningEffort: 'persistent' }
+await setPersistent(false)
+assert.equal("reasoningEffort" in selections.at(-1), false)
 console.log('ALL CLIENT SMOKE TESTS PASSED')
