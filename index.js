@@ -275,14 +275,6 @@ export function apply(ctx, config = {}) {
 
   ctx.on('agent/disposed', ({ agent }) => { states.delete(agent) })
 
-  // Track productive actions from durable tool activity. In PTC mode the
-  // model's outer call is run_code; its inner tool calls are recorded as
-  // tool/ptc-dispatch events. Read-only checks and planning/state tools never
-  // count as productive progress, so inspection loops cannot defeat the guard.
-  const markIfProductive = (agent, name) => {
-    if (agent !== undefined && isProductiveTool(name)) stateFor(agent).productiveWorkCount += 1
-  }
-
   ctx.on('session/event', (session, event) => {
     const agent = ctx.agents.get(session.id)
     if (agent === undefined || agent.session !== session) return
@@ -291,14 +283,21 @@ export function apply(ctx, config = {}) {
       resetTurn(state, event.data?.turn)
     } else if (event.type === 'assistant/message') {
       state.assistantMessages += 1
-    } else if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch') {
-      markIfProductive(agent, event.data?.name)
     }
   })
 
-  // Native direct tool results also mark productive work (nested PTC results
-  // may or may not emit here, but the durable dispatch events above cover them).
-  ctx.on('tools/result', (exec) => {
+  // Track productive work from SUCCESSFUL tool results only. Both native
+  // direct calls and nested PTC program calls finish through the tool
+  // pipeline and emit tools/result with exec.agent, exec.name and an
+  // explicit isError flag. Failed calls, read-only checks and planning/
+  // state tools never count, so looped failures or inspection cannot
+  // defeat the stall guard.
+  const markIfProductive = (agent, name) => {
+    if (agent !== undefined && isProductiveTool(name)) stateFor(agent).productiveWorkCount += 1
+  }
+
+  ctx.on('tools/result', (exec, result) => {
+    if (result?.isError === true) return
     markIfProductive(exec?.agent, exec?.name)
   })
 

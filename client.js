@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
       toggleLabel: '为当前会话开启或关闭持久模式',
       failed: '切换持久模式失败',
       dockActive: '∞ 持久模式已开启',
-      dockHint: '自动续跑 · 强制自检 · 不验收不收工',
+      dockHint: '自动续跑 · 强制自检 · 无进展自动暂停',
     }
 
     const en = {
@@ -34,7 +34,7 @@ window.__ModuleLoader__.load({
       toggleLabel: 'Enable or disable persistent mode for this session',
       failed: 'Could not switch persistent mode',
       dockActive: '∞ Persistent mode on',
-      dockHint: 'Auto-continue · mandatory audit · won\'t stop until verified',
+      dockHint: 'Auto-continue · mandatory audit · auto-pause on no progress',
     }
 
     const CSS_TEXT = [

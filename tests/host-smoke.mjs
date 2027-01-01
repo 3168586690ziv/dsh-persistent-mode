@@ -99,7 +99,6 @@ assert.equal(h.savedDefaults.length, 0)
 await h.agentDefaultModel.saveSelection(selection('p', 'm1', 'high'))
 assert.equal(h.savedDefaults.length, 1)
 assert.deepEqual(h.savedDefaults.at(-1), { provider: 'p', model: 'm1', reasoningEffort: 'high' })
-assert.equal(typeof h.agentDefaultModel.saveSelection, 'function')
 
 // --- 3. policy section is dynamic and includes anti-idle guidance ---
 const section = h.sections.get('persistent-mode:policy')
@@ -117,12 +116,12 @@ const agent = { id: 'a1', session, model: { current: () => selection('p', 'm1', 
 h.agents.set('a1', agent)
 const startTurn = (turn) => h.fire("session/event", session, { type: "turn/start", data: { turn } })
 const stopTurn = (turn, aborted = false) => h.fire("agent/turn-stopping", { agent, turn, signal: { aborted } })
-const productive = (name = "write") => h.fire("session/event", session, { type: "tool/call", data: { name } })
-const ptc = (name) => h.fire("session/event", session, { type: "tool/ptc-dispatch", data: { name } })
-const check = (name = "read") => h.fire("session/event", session, { type: "tool/call", data: { name } })
+const toolResult = (name, isError = false) => h.fire("tools/result", { name, agent }, { isError })
+const productive = (name = "write") => toolResult(name, false)
+const check = (name = "read") => toolResult(name, false)
 const assistant = () => h.fire("session/event", session, { type: "assistant/message" })
 
-// --- 5. non-persistent mode never steers; persistent mode steers ---
+// --- 5. baseline: persistent mode steers a bare stop with no-progress warning; other modes never steer ---
 startTurn(1)
 stopTurn(1)
 assert.equal(steered.length, 1)
@@ -139,79 +138,94 @@ const qa = await tool.execute({ status: 'completed', summary: 'answered', verifi
 assert.equal(qa.phase, 'accepted')
 assistant()
 stopTurn(2)
-const afterQa = steered.length
+assert.equal(steered.length, 1)
 
-// --- 7. productive work forces audit round ---
+// --- 7. successful productive work forces audit round ---
 startTurn(3)
-ptc("write") // PTC inner productive call counts
-check("read") // check-only never counts
+productive("write")
+check("read")
 assistant()
 const first = await tool.execute({ status: 'completed', summary: 'built it', verification: 'tests pass' }, { agent })
 assert.equal(first.phase, 'audit_required')
 const dup = await tool.execute({ status: 'completed', summary: 'built it', verification: 'tests pass' }, { agent })
 assert.equal(dup.phase, 'audit_required')
 stopTurn(3)
-assert.equal(steered.length, afterQa + 1)
+assert.equal(steered.length, 2)
 assert.match(steered.at(-1).content[0].text, /收尾确认/)
 assistant()
 const second = await tool.execute({ status: 'completed', summary: 'built it', verification: 'tests pass + reviewed' }, { agent })
 assert.equal(second.phase, 'accepted')
 stopTurn(3)
-assert.equal(steered.length, afterQa + 1)
+assert.equal(steered.length, 2)
 
-// --- 8. blocked / need_user_input accepted immediately ---
+// --- 8. failed productive calls and read-only checks never count as progress ---
 startTurn(4)
+toolResult("write", true) // failed write does not count
+toolResult("pwsh", true) // failed command does not count
+check("read")
+stopTurn(4)
+assert.equal(steered.length, 3)
+assert.match(steered.at(-1).content[0].text, /无进展警告/)
+assistant()
+const noAudit = await tool.execute({ status: 'completed', summary: 'nothing changed', verification: 'only failed attempts' }, { agent })
+assert.equal(noAudit.phase, 'accepted') // no successful productive result -> no audit round
+stopTurn(4)
+assert.equal(steered.length, 3)
+
+// --- 9. blocked / need_user_input accepted immediately ---
+startTurn(5)
 productive("pwsh")
 const blocked = await tool.execute({ status: 'blocked', summary: 'blocked', verification: 'tried x' }, { agent })
 assert.equal(blocked.phase, 'accepted')
-stopTurn(4)
-assert.equal(steered.length, afterQa + 1)
-startTurn(5)
+stopTurn(5)
+assert.equal(steered.length, 3)
+startTurn(6)
 const need = await tool.execute({ status: 'need_user_input', summary: 'need key', verification: 'asked' }, { agent })
 assert.equal(need.phase, 'accepted')
+stopTurn(6)
+assert.equal(steered.length, 3)
 
-// --- 9. inactive tool call returns inactive ---
+// --- 10. inactive tool call returns inactive ---
 mode = 'medium'
 const inactive = await tool.execute({ status: 'completed', summary: 'x', verification: 'y' }, { agent })
 assert.equal(inactive.phase, 'inactive')
 mode = 'persistent'
 
-// --- 10. check-only loops never reset guard; paused after stallLimit=3 ---
-steered.length = 0
-startTurn(6)
-check("read")
-ptc("read")
-ptc("web_fetch")
-h.fire("tools/result", { name: "grep", agent })
-stopTurn(6) // stall 1 -> steer
-assert.match(steered.at(-1).content[0].text, /无进展警告/)
-check("read")
-stopTurn(6) // stall 2 -> steer
-check("glob")
-stopTurn(6) // stall 3 -> pause, no steer
-assert.equal(steered.length, 2)
-
-// --- 11. productive progress resets stall counter ---
+// --- 11. check-only loops never reset guard; paused after stallLimit=3 ---
 steered.length = 0
 startTurn(7)
-stopTurn(7) // stall 1 steer
-stopTurn(7) // stall 2 steer
-productive("edit") // progress resets stall to 0
-stopTurn(7) // progressed -> steer (auto-continue), stall reset 0
+check("read")
+check("grep")
+toolResult("read_image", false)
+stopTurn(7) // stall 1 -> steer
+assert.match(steered.at(-1).content[0].text, /无进展警告/)
+check("read")
+stopTurn(7) // stall 2 -> steer
+check("glob")
+stopTurn(7) // stall 3 -> pause, no steer
+assert.equal(steered.length, 2)
+
+// --- 12. productive success resets the stall counter ---
+steered.length = 0
+startTurn(8)
+stopTurn(8) // stall 1 steer
+stopTurn(8) // stall 2 steer
+productive("edit") // success resets stall to 0
+stopTurn(8) // progressed -> auto-continue steer
 assert.equal(steered.length, 3)
 assert.match(steered.at(-1).content[0].text, /自动续跑/)
-stopTurn(7) // stall 1 steer
-stopTurn(7) // stall 2 steer
+stopTurn(8) // stall 1 steer
+stopTurn(8) // stall 2 steer
 assert.equal(steered.length, 5)
-stopTurn(7) // stall 3 stop
-assert.equal(steered.length, 5)
-
-// --- 12. aborted signal does not steer ---
-startTurn(8)
-stopTurn(8, true)
+stopTurn(8) // stall 3 pause
 assert.equal(steered.length, 5)
 
-// --- 13. dispose restores all wrapped methods and registrations ---
+// --- 13. aborted signal does not steer ---
+startTurn(9)
+stopTurn(9, true)
+assert.equal(steered.length, 5)
+
+// --- 14. dispose restores wrapped methods and registrations ---
 h.dispose()
 assert.equal(h.llm.resolveModelInfo, h.orig.resolveModelInfo)
 assert.equal(h.llm.resolveCallConfig, h.orig.resolveCallConfig)
@@ -219,4 +233,4 @@ assert.equal(h.llm.prepareCall, h.orig.prepareCall)
 assert.equal(h.sections.size, 0)
 assert.equal(h.tools.size, 0)
 
-console.log('ALL HOST SMOKE TESTS PASSED (v2 productive-progress guard)')
+console.log('ALL HOST SMOKE TESTS PASSED (v3 successful-productive-progress guard)')
