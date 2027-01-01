@@ -215,13 +215,23 @@ function foldDurable(state, event) {
   }
 }
 
-function createAutoMessage(text) {
+function createAutoMessage(text, summary) {
+  // Use a plugin-owned notice source instead of the human "user" source:
+  // DSH Chat treats later human inputs in one turn as interleaved input and
+  // then keeps the whole turn process expanded forever. A notice context
+  // still reaches the model but lets completed turns fold normally.
   return Object.freeze({
     id: randomUUID(),
     role: 'user',
     content: Object.freeze([Object.freeze({ type: 'text', text })]),
-    source: Object.freeze({ kind: 'user' }),
+    source: Object.freeze({ kind: 'persistent-mode', form: 'notice', summary }),
   })
+}
+
+const PHASE_SUMMARIES = {
+  'auto-continue': '持久模式：自动续跑',
+  'no-progress-warning': '持久模式：无进展警告',
+  'closing-confirmation': '持久模式：收尾确认',
 }
 
 export async function apply(ctx, config = {}) {
@@ -486,7 +496,7 @@ export async function apply(ctx, config = {}) {
       phase = 'auto-continue'
     }
     try {
-      agent.steer(createAutoMessage(text))
+      agent.steer(createAutoMessage(text, PHASE_SUMMARIES[phase] ?? '持久模式'))
       state.continuations += 1
       state.lastPhase = phase
       ctx.logger.info('persistent-mode: auto-continue #%d for agent "%s" (turn %d, phase %s, productive %d, stall %d/%d)', state.continuations, String(agent.id), turn, phase, state.productiveWorkCount, state.stallCount, stallLimit)
