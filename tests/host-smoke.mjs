@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { apply } from '../index.js'
 
-function createHarness(config) {
+async function createHarness(config) {
   const listeners = new Map()
   const cleanups = []
   const emitted = []
@@ -45,7 +45,7 @@ function createHarness(config) {
     emit(event, ...args) { emitted.push([event, ...args]) },
     get(name) { return name === "agentDefaultModel" ? agentDefaultModel : undefined },
     llm,
-    agents: { get: id => agents.get(id) },
+    agents: { get: id => agents.get(id), list: () => Array.from(agents.values()) },
     systemPrompt: {
       section(section) { sections.set(section.name, section); return () => sections.delete(section.name) },
     },
@@ -53,12 +53,19 @@ function createHarness(config) {
       register(def) { tools.set(def.name, def); return () => tools.delete(def.name) },
     },
   }
-  apply(ctx, config)
+  await apply(ctx, config)
   return {
     ctx, orig, llm, agentDefaultModel, listeners, cleanups, emitted, sections, tools, agents, savedDefaults,
     fire(event, ...args) {
       const list = listeners.get(event) ?? []
       for (const fn of list) fn(...args)
+    },
+    async fireAsync(event, ...args) {
+      const list = listeners.get(event) ?? []
+      for (const fn of list) {
+        const result = fn(...args)
+        if (result !== null && result !== undefined && typeof result.then === 'function') await result
+      }
     },
     dispose() { for (const fn of cleanups.toReversed()) fn() },
   }
@@ -69,7 +76,7 @@ function selection(provider, model, effort) {
 }
 
 // --- 1. catalog injection + validation + preparation mapping ---
-const h = createHarness({ auditRounds: 1, stallLimit: 3 })
+const h = await createHarness({ auditRounds: 1, stallLimit: 3 })
 assert.equal(h.sections.has('persistent-mode:policy'), true)
 assert.equal(h.tools.has('persistent_finish'), true)
 assert.ok(h.emitted.some(e => e[0] === 'llm/adapters-updated'))
@@ -225,7 +232,107 @@ startTurn(9)
 stopTurn(9, true)
 assert.equal(steered.length, 5)
 
-// --- 14. dispose restores wrapped methods and registrations ---
+
+// --- 15. rebuild per-turn state from durable session events after reload/resume ---
+function makeSession(id, events) {
+  return {
+    id,
+    seq: events.length > 0 ? events[events.length - 1].seq + 1 : 0,
+    readEvents(fromSeq = 0) {
+      return Promise.resolve(events.filter(e => e.seq >= fromSeq))
+    },
+  }
+}
+const finishText = (phase) => JSON.stringify({ ok: true, phase, next: "guidance" })
+
+// 15a. accepted completion survives a plugin reload mid-turn (no spurious warning)
+const hR = await createHarness({ auditRounds: 1, stallLimit: 3 })
+const acceptedEvents = [
+  { seq: 1, type: "turn/start", data: { turn: 1 } },
+  { seq: 2, type: "assistant/message", data: {} },
+  { seq: 3, type: "tool/call", data: { callId: "c1", name: "run_code" } },
+  { seq: 4, type: "tool/ptc-dispatch", data: { name: "write", isError: false, content: [{ type: "text", text: "ok" }] } },
+  { seq: 5, type: "tool/result", data: { turn: 1, step: 1, message: { toolCallId: "c1", isError: false, content: [{ type: "text", text: "ok" }] } } },
+  { seq: 6, type: "assistant/message", data: {} },
+  { seq: 7, type: "tool/ptc-dispatch", data: { name: "persistent_finish", isError: false, content: [{ type: "text", text: finishText("audit_required") }] } },
+  { seq: 8, type: "assistant/message", data: {} },
+  { seq: 9, type: "tool/ptc-dispatch", data: { name: "persistent_finish", isError: false, content: [{ type: "text", text: finishText("accepted") }] } },
+]
+const sessionR = makeSession("r1", acceptedEvents)
+const steeredR = []
+const agentR = { id: "r1", session: sessionR, model: { current: () => selection("p", "m1", "persistent") }, steer: msg => steeredR.push(msg) }
+hR.agents.set("r1", agentR)
+await hR.fireAsync("agent/created", { agent: agentR })
+await hR.fireAsync("agent/turn-stopping", { agent: agentR, turn: 1, signal: { aborted: false } })
+assert.equal(steeredR.length, 0) // accepted was recovered -> no warning, no steer
+const reloadFinish = await hR.tools.get("persistent_finish").execute({ status: "completed", summary: "again", verification: "log" }, { agent: agentR })
+assert.equal(reloadFinish.phase, "accepted")
+
+// 15b. recovery during audit keeps the audit requirement and does not skip it
+const hA = await createHarness({ auditRounds: 1, stallLimit: 3 })
+const auditEvents = [
+  { seq: 1, type: "turn/start", data: { turn: 1 } },
+  { seq: 2, type: "assistant/message", data: {} },
+  { seq: 3, type: "tool/ptc-dispatch", data: { name: "write", isError: false, content: [{ type: "text", text: "ok" }] } },
+  { seq: 4, type: "assistant/message", data: {} },
+  { seq: 5, type: "tool/ptc-dispatch", data: { name: "persistent_finish", isError: false, content: [{ type: "text", text: finishText("audit_required") }] } },
+]
+const sessionA = makeSession("a9", auditEvents)
+const agentA = { id: "a9", session: sessionA, model: { current: () => selection("p", "m1", "persistent") }, steer: () => {} }
+hA.agents.set("a9", agentA)
+await hA.fireAsync("agent/created", { agent: agentA })
+const stillAudit = await hA.tools.get("persistent_finish").execute({ status: "completed", summary: "built", verification: "tests" }, { agent: agentA })
+assert.equal(stillAudit.phase, "audit_required") // same assistant message after recovery cannot bypass audit
+hA.fire("session/event", sessionA, { type: "assistant/message" })
+const afterAudit = await hA.tools.get("persistent_finish").execute({ status: "completed", summary: "built", verification: "tests + review" }, { agent: agentA })
+assert.equal(afterAudit.phase, "accepted") // audit already spent in log -> next claim accepted
+
+// 15c. recovery counts only successful productive results for progress
+const hP = await createHarness({ auditRounds: 1, stallLimit: 3 })
+const progressEvents = [
+  { seq: 1, type: "turn/start", data: { turn: 1 } },
+  { seq: 2, type: "assistant/message", data: {} },
+  { seq: 3, type: "tool/call", data: { callId: "c1", name: "run_code" } },
+  { seq: 4, type: "tool/ptc-dispatch", data: { name: "write", isError: false, content: [{ type: "text", text: "ok" }] } },
+  { seq: 5, type: "tool/ptc-dispatch", data: { name: "pwsh", isError: true, content: [{ type: "text", text: "failed" }] } },
+  { seq: 6, type: "tool/ptc-dispatch", data: { name: "read", isError: false, content: [{ type: "text", text: "read" }] } },
+]
+const sessionP = makeSession("p9", progressEvents)
+const steeredP = []
+const agentP = { id: "p9", session: sessionP, model: { current: () => selection("p", "m1", "persistent") }, steer: msg => steeredP.push(msg) }
+hP.agents.set("p9", agentP)
+await hP.fireAsync("agent/created", { agent: agentP })
+await hP.fireAsync("agent/turn-stopping", { agent: agentP, turn: 1, signal: { aborted: false } })
+assert.equal(steeredP.length, 1)
+assert.match(steeredP[0].content[0].text, /自动续跑/) // productive write recovered -> progressed, not no-progress warning
+const recoveredAudit = await hP.tools.get("persistent_finish").execute({ status: "completed", summary: "built", verification: "tests" }, { agent: agentP })
+assert.equal(recoveredAudit.phase, "audit_required")
+
+// 15d. new productive work after acceptance invalidates it and requires a fresh audit
+const hW = await createHarness({ auditRounds: 1, stallLimit: 3 })
+const afterAcceptEvents = [
+  { seq: 1, type: "turn/start", data: { turn: 1 } },
+  { seq: 2, type: "assistant/message", data: {} },
+  { seq: 3, type: "tool/ptc-dispatch", data: { name: "write", isError: false, content: [{ type: "text", text: "ok" }] } },
+  { seq: 4, type: "assistant/message", data: {} },
+  { seq: 5, type: "tool/ptc-dispatch", data: { name: "persistent_finish", isError: false, content: [{ type: "text", text: finishText("audit_required") }] } },
+  { seq: 6, type: "assistant/message", data: {} },
+  { seq: 7, type: "tool/ptc-dispatch", data: { name: "persistent_finish", isError: false, content: [{ type: "text", text: finishText("accepted") }] } },
+  { seq: 8, type: "assistant/message", data: {} },
+  { seq: 9, type: "tool/ptc-dispatch", data: { name: "edit", isError: false, content: [{ type: "text", text: "edited" }] } },
+]
+const sessionW = makeSession("w9", afterAcceptEvents)
+const steeredW = []
+const agentW = { id: "w9", session: sessionW, model: { current: () => selection("p", "m1", "persistent") }, steer: msg => steeredW.push(msg) }
+hW.agents.set("w9", agentW)
+await hW.fireAsync("agent/created", { agent: agentW })
+await hW.fireAsync("agent/turn-stopping", { agent: agentW, turn: 1, signal: { aborted: false } })
+assert.equal(steeredW.length, 1)
+assert.match(steeredW[0].content[0].text, /自动续跑/) // acceptance was invalidated by the new edit
+const reaudit = await hW.tools.get("persistent_finish").execute({ status: "completed", summary: "edited more", verification: "tests again" }, { agent: agentW })
+assert.equal(reaudit.phase, "audit_required") // fresh audit needed for the new work
+
+// --- 16. dispose restores wrapped methods and registrations ---
 h.dispose()
 assert.equal(h.llm.resolveModelInfo, h.orig.resolveModelInfo)
 assert.equal(h.llm.resolveCallConfig, h.orig.resolveCallConfig)
@@ -233,4 +340,4 @@ assert.equal(h.llm.prepareCall, h.orig.prepareCall)
 assert.equal(h.sections.size, 0)
 assert.equal(h.tools.size, 0)
 
-console.log('ALL HOST SMOKE TESTS PASSED (v3 successful-productive-progress guard)')
+console.log('ALL HOST SMOKE TESTS PASSED (v4 durable recovery + acceptance invalidation)')

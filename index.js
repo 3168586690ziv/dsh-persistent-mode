@@ -103,6 +103,7 @@ function createState() {
     workAtLastStop: 0,
     stallCount: 0,
     lastPhase: 'idle',
+    calls: {},
   }
 }
 
@@ -122,6 +123,98 @@ function resetTurn(state, turn) {
   state.lastPhase = 'idle'
 }
 
+function finishPhaseOfContent(content) {
+  if (!Array.isArray(content)) return undefined
+  for (const block of content) {
+    if (block === null || typeof block !== 'object' || block.type !== 'text' || typeof block.text !== 'string') continue
+    try {
+      const parsed = JSON.parse(block.text)
+      if (parsed !== null && typeof parsed === 'object' && typeof parsed.phase === 'string') return parsed.phase
+    } catch {}
+  }
+  return undefined
+}
+
+function applyFinishPhase(state, phase) {
+  if (phase === 'accepted') {
+    state.accepted = true
+    state.auditAwaitingMessage = false
+    state.lastPhase = 'accepted'
+    return
+  }
+  if (phase === 'audit_required') {
+    if (state.auditAwaitingMessage && state.assistantMessages <= state.auditStartedAtMessages) return
+    state.auditRoundsUsed += 1
+    state.auditStartedAtMessages = state.assistantMessages
+    state.auditAwaitingMessage = true
+    state.lastPhase = 'audit-required'
+  }
+}
+
+/** Count one productive result; new work after an acceptance invalidates that acceptance. */
+function noteProductive(state) {
+  if (state.accepted) {
+    state.accepted = false
+    state.auditAwaitingMessage = false
+    state.auditRoundsUsed = 0
+    state.auditStartedAtMessages = 0
+    state.claim = null
+  }
+  state.productiveWorkCount += 1
+}
+
+/** Fold one durable session event into per-turn state (used to rebuild after reload/resume). */
+function foldDurable(state, event) {
+  if (event === null || typeof event !== 'object') return
+  const data = event.data
+  switch (event.type) {
+    case 'turn/start':
+      resetTurn(state, data?.turn)
+      state.calls = {}
+      return
+    case 'assistant/message':
+      state.assistantMessages += 1
+      return
+    case 'tool/call': {
+      if (data !== null && typeof data === 'object' && typeof data.callId === 'string' && typeof data.name === 'string') {
+        if (state.calls === undefined) state.calls = {}
+        state.calls[data.callId] = data.name
+      }
+      return
+    }
+    case 'tool/ptc-dispatch': {
+      if (data === null || typeof data !== 'object') return
+      if (data.name === TOOL_NAME) {
+        if (data.isError !== true) {
+          const phase = finishPhaseOfContent(data.content)
+          if (phase !== undefined) applyFinishPhase(state, phase)
+        }
+      } else if (data.isError !== true && isProductiveTool(data.name)) {
+        noteProductive(state)
+      }
+      return
+    }
+    case 'tool/result': {
+      const message = data?.message
+      if (message === null || typeof message !== 'object') return
+      const callId = message.toolCallId
+      const name = state.calls !== undefined && callId !== undefined ? state.calls[callId] : undefined
+      if (name === undefined) return
+      if (name === TOOL_NAME) {
+        if (message.isError !== true) {
+          const phase = finishPhaseOfContent(message.content)
+          if (phase !== undefined) applyFinishPhase(state, phase)
+        }
+      } else if (message.isError !== true && isProductiveTool(name)) {
+        noteProductive(state)
+      }
+      return
+    }
+    default:
+      return
+  }
+}
+
 function createAutoMessage(text) {
   return Object.freeze({
     id: randomUUID(),
@@ -131,10 +224,12 @@ function createAutoMessage(text) {
   })
 }
 
-export function apply(ctx, config = {}) {
+export async function apply(ctx, config = {}) {
   const auditRounds = Number.isSafeInteger(config.auditRounds) && config.auditRounds >= 0 ? config.auditRounds : DEFAULT_AUDIT_ROUNDS
   const stallLimit = Number.isSafeInteger(config.stallLimit) && config.stallLimit >= 0 ? config.stallLimit : DEFAULT_STALL_LIMIT
   const states = new Map()
+  const rebuilding = new Map()
+  const rebuildPromises = new Map()
   const stateFor = (agent) => {
     let state = states.get(agent)
     if (state === undefined) {
@@ -142,6 +237,46 @@ export function apply(ctx, config = {}) {
       states.set(agent, state)
     }
     return state
+  }
+
+  // The session log is the source of truth. Rebuild per-turn state from
+  // durable events so a plugin reload/HMR, resume or fork never loses an
+  // already-accepted completion, an in-progress audit round, or productive
+  // progress accumulated earlier in the current turn.
+  const rebuildAgent = async (agent) => {
+    const tracker = { buffer: [] }
+    rebuilding.set(agent, tracker)
+    try {
+      const fresh = createState()
+      let lastSeq = -1
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const events = await agent.session.readEvents(lastSeq + 1)
+        if (Array.isArray(events) && events.length > 0) {
+          for (const event of events) {
+            foldDurable(fresh, event)
+            if (typeof event.seq === 'number' && event.seq > lastSeq) lastSeq = event.seq
+          }
+          continue
+        }
+        break
+      }
+      for (const event of tracker.buffer) {
+        if (typeof event.seq !== 'number' || event.seq > lastSeq) foldDurable(fresh, event)
+      }
+      states.set(agent, fresh)
+    } catch (error) {
+      ctx.logger.warn('persistent-mode: could not rebuild state for agent "%s": %s', String(agent.id), error instanceof Error ? error.message : String(error))
+      states.set(agent, createState())
+    } finally {
+      rebuilding.delete(agent)
+    }
+  }
+  const scheduleRebuild = (agent) => {
+    const existing = rebuildPromises.get(agent)
+    if (existing !== undefined) return existing
+    const promise = rebuildAgent(agent).finally(() => { rebuildPromises.delete(agent) })
+    rebuildPromises.set(agent, promise)
+    return promise
   }
 
   const POLICY_TEXT = [
@@ -273,11 +408,25 @@ export function apply(ctx, config = {}) {
     retirement: '持久模式已关闭。恢复正常工作节奏，按常规标准完成用户请求。',
   }), 'persistent-mode: policy section')
 
-  ctx.on('agent/disposed', ({ agent }) => { states.delete(agent) })
+  ctx.on('agent/disposed', ({ agent }) => {
+    states.delete(agent)
+    rebuilding.delete(agent)
+    rebuildPromises.delete(agent)
+  })
+
+  ctx.on('agent/created', ({ agent }) => {
+    if (typeof agent?.session?.readEvents === 'function') return scheduleRebuild(agent)
+    return undefined
+  })
 
   ctx.on('session/event', (session, event) => {
     const agent = ctx.agents.get(session.id)
     if (agent === undefined || agent.session !== session) return
+    const tracker = rebuilding.get(agent)
+    if (tracker !== undefined) {
+      tracker.buffer.push(event)
+      return
+    }
     const state = stateFor(agent)
     if (event.type === 'turn/start') {
       resetTurn(state, event.data?.turn)
@@ -293,15 +442,21 @@ export function apply(ctx, config = {}) {
   // state tools never count, so looped failures or inspection cannot
   // defeat the stall guard.
   const markIfProductive = (agent, name) => {
-    if (agent !== undefined && isProductiveTool(name)) stateFor(agent).productiveWorkCount += 1
+    if (agent !== undefined && isProductiveTool(name)) noteProductive(stateFor(agent))
   }
 
   ctx.on('tools/result', (exec, result) => {
     if (result?.isError === true) return
-    markIfProductive(exec?.agent, exec?.name)
+    const agent = exec?.agent
+    if (agent === undefined || rebuilding.has(agent)) return
+    markIfProductive(agent, exec?.name)
   })
 
-  ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
+  ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
+    const pending = rebuildPromises.get(agent)
+    if (pending !== undefined) {
+      try { await pending } catch {}
+    }
     if (signal?.aborted) return
     let selection
     try { selection = agent.model?.current?.() } catch { selection = undefined }
@@ -388,6 +543,10 @@ export function apply(ctx, config = {}) {
       if ((status !== 'completed' && status !== 'blocked' && status !== 'need_user_input') || summary.length === 0 || verification.length === 0) {
         throw new Error('persistent_finish requires status (completed | blocked | need_user_input), a non-empty summary and a non-empty verification.')
       }
+      const pendingRebuild = rebuildPromises.get(agent)
+      if (pendingRebuild !== undefined) {
+        try { await pendingRebuild } catch {}
+      }
       let selection
       try { selection = agent.model?.current?.() } catch { selection = undefined }
       if (!isPersistentSelection(selection)) {
@@ -423,4 +582,10 @@ export function apply(ctx, config = {}) {
       return { ok: true, phase: 'accepted', next: ACCEPTED_GUIDANCE }
     },
   }), 'persistent-mode: persistent_finish tool')
+
+  // Rebuild per-turn state for agents already live when this plugin loads
+  // (for example after a hot reload). New/resumed agents rebuild on agent/created.
+  for (const agent of ctx.agents.list()) {
+    if (typeof agent?.session?.readEvents === 'function') await scheduleRebuild(agent)
+  }
 }
