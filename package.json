@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-persistent-mode",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
   "description": "Persistent mode tier for every DSH model: automatic same-turn continuation, completion audit, and a stall guard.",

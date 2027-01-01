@@ -197,8 +197,11 @@ await stopTurn(4)
 assert.equal(steered.length, 3)
 assert.match(steered.at(-1).content[0].text, /无进展警告/)
 assistant()
-const noAudit = await tool.execute({ status: 'completed', summary: 'nothing changed', verification: 'only failed attempts observed' }, { agent })
-assert.equal(noAudit.phase, 'accepted')
+const failedOnly1 = await tool.execute({ status: 'completed', summary: 'nothing changed', verification: 'only failed attempts observed' }, { agent })
+assert.equal(failedOnly1.phase, 'audit_required') // failed productive attempts still require verification
+assistant()
+const failedOnly2 = await tool.execute({ status: 'completed', summary: 'nothing changed', verification: 'audit confirmed nothing changed actually' }, { agent })
+assert.equal(failedOnly2.phase, 'accepted')
 await stopTurn(4)
 assert.equal(steered.length, 3)
 
@@ -435,6 +438,46 @@ await hTime.fireAsync("agent/created", { agent: mainTime.agent })
 await hTime.fireAsync("agent/turn-stopping", { agent: mainTime.agent, turn: 1, signal: { aborted: false } })
 assert.equal(mainTime.steered.length, 0) // turn started 2 minutes ago -> maxMinutes=1 brake applies after reload
 
+// --- 15g. failed productive attempts still require an audit round for completed claims ---
+const hFail = await createHarness({ auditRounds: 1, stallLimit: 3 })
+const sessionFail = { id: "ff1" }
+const mainFail = makeAgent("ff1", sessionFail)
+hFail.agents.set("ff1", mainFail.agent)
+hFail.fire("session/event", sessionFail, { type: "turn/start", data: { turn: 1 } })
+hFail.fire("tools/result", { name: "write", agent: mainFail.agent, arguments: { file_path: "x.txt" } }, { isError: true })
+hFail.fire("session/event", sessionFail, { type: "assistant/message" })
+const failClaim1 = await hFail.tools.get("persistent_finish").execute({ status: "completed", summary: "wrote", verification: "write retried and succeeded" }, { agent: mainFail.agent })
+assert.equal(failClaim1.phase, "audit_required") // a failed productive attempt forces verification, no silent acceptance
+hFail.fire("session/event", sessionFail, { type: "assistant/message" })
+const failClaim2 = await hFail.tools.get("persistent_finish").execute({ status: "completed", summary: "wrote", verification: "confirmed nothing was actually changed" }, { agent: mainFail.agent })
+assert.equal(failClaim2.phase, "accepted")
+
+// --- 15h. wall-clock brake acts mid-turn: cancels a looping agent without waiting for turn end ---
+const hMid = await createHarness({ auditRounds: 1, stallLimit: 0, maxMinutes: 0.0001, maxContinuations: 0 }) // ~6ms
+const sessionMid = { id: "mid1" }
+const mainMid = makeAgent("mid1", sessionMid)
+const cancels = []
+mainMid.agent.cancel = cause => { cancels.push(cause) }
+hMid.agents.set("mid1", mainMid.agent)
+hMid.fire("session/event", sessionMid, { type: "turn/start", data: { turn: 1 } })
+await new Promise(resolve => setTimeout(resolve, 25))
+hMid.fire("session/event", sessionMid, { type: "assistant/message" })
+assert.equal(cancels.length, 1)
+assert.equal(cancels[0].kind, "hook")
+assert.match(cancels[0].reason, /maxMinutes/)
+hMid.fire("session/event", sessionMid, { type: "assistant/message" })
+assert.equal(cancels.length, 1) // cancel only once
+const hMid2 = await createHarness({ auditRounds: 1, stallLimit: 0, maxMinutes: 0.0001, maxContinuations: 0 })
+const sessionMid2 = { id: "mid2" }
+const mainMid2 = makeAgent("mid2", sessionMid2)
+const cancels2 = []
+mainMid2.agent.cancel = cause => { cancels2.push(cause) }
+hMid2.agents.set("mid2", mainMid2.agent)
+hMid2.fire("session/event", sessionMid2, { type: "turn/start", data: { turn: 1 } })
+await new Promise(resolve => setTimeout(resolve, 25))
+hMid2.fire("tools/result", { name: "write", agent: mainMid2.agent, arguments: { file_path: "y.txt" } }, { isError: false })
+assert.equal(cancels2.length, 1) // tool-result path also enforces the brake
+
 // --- 16. rebuild failure fails safe: no auto-continue, completed still audited ---
 const hF = await createHarness({ auditRounds: 1, stallLimit: 3 })
 const sessionF = { id: 'f1', seq: 5, readEvents: () => Promise.reject(new Error('storage unavailable')) }
@@ -460,4 +503,4 @@ assert.equal(h.llm.prepareCall, h.orig.prepareCall)
 assert.equal(h.sections.size, 0)
 assert.equal(h.tools.size, 0)
 
-console.log('ALL HOST SMOKE TESTS PASSED (v2.0: metadata-first progress, evidence-bound claims, audit for blocked, hard brakes, ordered effort)')
+console.log('ALL HOST SMOKE TESTS PASSED (v2.2: failed-attempt audit, mid-turn time brake, plus v2.0/v2.1 behaviors)')

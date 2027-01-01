@@ -396,6 +396,30 @@ export async function apply(ctx, config = {}) {
     return BUILTIN_PRODUCTIVE_TOOLS.has(name)
   }
 
+  /**
+   * Wall-clock hard brake enforced inside the turn: a model looping tool calls
+   * without ever stopping would never reach turn-stopping, so the limit is also
+   * checked on every assistant message and tool result. Exceeding it cancels
+   * the running turn with a hook cause.
+   */
+  const enforceTimeBrake = (agent) => {
+    if (maxMinutes <= 0) return
+    const state = stateFor(agent)
+    if (state.accepted === true || state.rebuildFailed === true || state.stalledOut === true) return
+    let selection
+    try { selection = agent.model?.current?.() } catch { selection = undefined }
+    if (!isPersistentSelection(selection)) return
+    if (Date.now() - state.turnStartedAt < maxMinutes * 60000) return
+    state.stalledOut = true
+    state.lastPhase = 'max-minutes'
+    ctx.logger.warn('persistent-mode: cancelling agent "%s": maxMinutes=%s reached mid-turn', String(agent.id), String(maxMinutes))
+    try {
+      if (typeof agent.cancel === 'function') agent.cancel({ kind: 'hook', reason: 'persistent-mode: maxMinutes limit reached' })
+    } catch (error) {
+      ctx.logger.warn('persistent-mode: could not cancel agent "%s": %s', String(agent.id), error instanceof Error ? error.message : String(error))
+    }
+  }
+
   // Rebuild per-turn state from durable session events after reload/HMR/resume.
   const rebuildAgent = async (agent) => {
     const tracker = { buffer: [] }
@@ -609,6 +633,7 @@ export async function apply(ctx, config = {}) {
       if (typeof event.time === 'number') state.turnStartedAt = event.time
     } else if (event.type === 'assistant/message') {
       state.assistantMessages += 1
+      enforceTimeBrake(agent)
     }
   })
 
@@ -619,6 +644,7 @@ export async function apply(ctx, config = {}) {
     if (typeof name !== 'string') return
     const state = stateFor(agent)
     recordToolResult(state, name, exec?.arguments, result?.isError === true, isProgressTool(agent, name))
+    enforceTimeBrake(agent)
   })
 
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
@@ -683,7 +709,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => ctx.tools.register({
     name: TOOL_NAME,
     host: 'independent',
-    description: 'Declare the outcome of a Persistent-mode (持久) task. Call this only when the current reasoning effort is 持久. status="completed" must be backed by evidence citing successful productive tool actions actually performed this turn when any existed: each evidence item needs tool (real nested tool name in PTC mode, not run_code), target (file path/command/object) and result (observed outcome). Claims citing non-existent actions are rejected with evidence-required. If productive work was done, or rebuild of turn state failed, the first completed claim enters an independent audit round; call again with matching evidence after the audit to be accepted. status="blocked" and "need_user_input" also require a confirmation round before they are accepted; verify real blockage / necessity before claiming. summary: concise statement of what was achieved or what blocks the task. verification: concrete verification evidence.',
+    description: 'Declare the outcome of a Persistent-mode (持久) task. Call this only when the current reasoning effort is 持久. status="completed" must be backed by evidence citing successful productive tool actions actually performed this turn when any existed: each evidence item needs tool (real nested tool name in PTC mode, not run_code), target (file path/command/object) and result (observed outcome). Claims citing non-existent actions are rejected with evidence-required. If productive work was done, any productive attempt failed, or rebuild of turn state failed, the first completed claim enters an independent audit round; call again with matching evidence after the audit to be accepted. status="blocked" and "need_user_input" also require a confirmation round before they are accepted; verify real blockage / necessity before claiming. summary: concise statement of what was achieved or what blocks the task. verification: concrete verification evidence.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -763,7 +789,7 @@ export async function apply(ctx, config = {}) {
           return { ok: true, phase: 'evidence-required', next: evidenceRequiredGuidance(state.observedActions) }
         }
       }
-      const statusNeedsAudit = auditRounds > 0 && (status === 'completed' ? (state.productiveWorkCount > 0 || state.rebuildFailed === true) : true)
+      const statusNeedsAudit = auditRounds > 0 && (status === 'completed' ? (state.productiveWorkCount > 0 || state.failedProductiveCount > 0 || state.rebuildFailed === true) : true)
       if (statusNeedsAudit) {
         if (state.auditAwaitingMessage && state.assistantMessages <= state.auditStartedAtMessages) {
           return { ok: true, phase: 'audit_required', next: auditGuidanceFor(status) }
