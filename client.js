@@ -153,11 +153,36 @@ window.__ModuleLoader__.load({
       const efforts = reasoning !== undefined && Array.isArray(reasoning.efforts) ? reasoning.efforts : []
       const def = reasoning !== undefined ? reasoning.defaultEffort : undefined
       if (typeof def === 'string' && def !== PERSISTENT && efforts.some(e => e.id === def)) return def
-      const preference = ['high', 'max', 'xhigh', 'medium', 'low', 'ultra']
-      for (const id of preference) {
-        if (efforts.some(e => e.id === id)) return id
+      for (let i = efforts.length - 1; i >= 0; i--) {
+        const effort = efforts[i]
+        if (effort === null || typeof effort !== 'object' || typeof effort.id !== 'string') continue
+        if (effort.id === PERSISTENT || effort.id === 'default' || effort.id === 'off' || effort.id === 'none') continue
+        return effort.id
       }
       return undefined
+    }
+
+    const PREVIOUS_KEY_PREFIX = 'dsh-persistent-mode:previous-effort:'
+    function readStoredPrevious(sessionId) {
+      try {
+        if (typeof localStorage === 'undefined') return null
+        const raw = localStorage.getItem(PREVIOUS_KEY_PREFIX + String(sessionId))
+        return raw === null ? null : JSON.parse(raw)
+      } catch {
+        return null
+      }
+    }
+    function writeStoredPrevious(sessionId, value) {
+      try {
+        if (typeof localStorage === 'undefined') return
+        localStorage.setItem(PREVIOUS_KEY_PREFIX + String(sessionId), JSON.stringify(value))
+      } catch {}
+    }
+    function clearStoredPrevious(sessionId) {
+      try {
+        if (typeof localStorage === 'undefined') return
+        localStorage.removeItem(PREVIOUS_KEY_PREFIX + String(sessionId))
+      } catch {}
     }
 
     function makeSetPersistent(scope, sessionId) {
@@ -169,6 +194,9 @@ window.__ModuleLoader__.load({
         if (current === null || current === undefined) throw new Error("This session has no model selection yet.")
         let selection
         if (enabled) {
+          if (current.reasoningEffort !== PERSISTENT) {
+            writeStoredPrevious(sessionId, { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort })
+          }
           selection = { provider: current.provider, model: current.model, reasoningEffort: PERSISTENT }
         } else {
           let model
@@ -176,13 +204,28 @@ window.__ModuleLoader__.load({
             if (group.id !== current.provider) continue
             model = (group.models !== undefined ? group.models : []).find(m => m.id === current.model)
           }
-          const effort = normalEffortFor(model)
+          const previous = readStoredPrevious(sessionId)
+          let effort
+          const canRestore = previous !== null && previous !== undefined && previous.provider === current.provider && previous.model === current.model
+          if (canRestore) {
+            if (previous.reasoningEffort === undefined || previous.reasoningEffort === null) {
+              effort = undefined
+            } else if (previous.reasoningEffort !== PERSISTENT) {
+              const efforts = model !== undefined && model !== null && model.reasoning !== undefined && Array.isArray(model.reasoning.efforts) ? model.reasoning.efforts : []
+              effort = efforts.some(e => e.id === previous.reasoningEffort) ? previous.reasoningEffort : normalEffortFor(model)
+            } else {
+              effort = normalEffortFor(model)
+            }
+          } else {
+            effort = normalEffortFor(model)
+          }
           selection = { provider: current.provider, model: current.model }
           if (effort !== undefined) selection.reasoningEffort = effort
         }
         const result = await directory.select(selection)
         if (result === undefined) throw new Error("Model selection is unavailable for this session.")
         if (!result.ok) throw new Error(result.error !== undefined && result.error !== null && typeof result.error.message === 'string' ? result.error.message : 'Selection failed.')
+        if (!enabled) clearStoredPrevious(sessionId)
       }
     }
 

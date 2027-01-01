@@ -59,4 +59,36 @@ assert.equal(paneOff.children[1].children[0].children[1].props["aria-checked"], 
 const paneReg = registeredSlots.find(([opts]) => opts.name === "conversation.input.model.pane")[0]
 const injected = paneReg.inject("s1")
 assert.equal(typeof injected.setPersistent, "function")
+// Toggle restores the effort that was active before persistent mode was enabled
+const store = new Map()
+globalThis.localStorage = {
+  getItem(key) { return store.has(key) ? store.get(key) : null },
+  setItem(key, value) { store.set(key, String(value)) },
+  removeItem(key) { store.delete(key) },
+}
+const selections = []
+const modelEntry = { id: 'm', name: 'M', reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }, { id: 'max' }, { id: 'persistent', name: '持久' }], defaultEffort: 'low' } }
+let currentSelection = { provider: 'p', model: 'm', reasoningEffort: 'max' }
+const fakeDirectory = {
+  async load() { return fakeDirectory.store.getSnapshot() },
+  store: { getSnapshot: () => ({ current: currentSelection, groups: [{ id: "p", models: [modelEntry] }] }) },
+  async select(selection) { selections.push(selection); currentSelection = selection; return { ok: true, value: undefined } },
+}
+ctx.modelDirectories = { directoryFor: () => fakeDirectory }
+const setPersistent = paneReg.inject('s1').setPersistent
+await setPersistent(true)
+assert.equal(selections[0].reasoningEffort, 'persistent')
+currentSelection = selections[0]
+await setPersistent(false)
+assert.equal(selections[1].reasoningEffort, 'max') // restored the pre-persistent effort, not default low
+// Without a remembered prior effort, fall back to the model default
+store.clear()
+currentSelection = { provider: 'p', model: 'm', reasoningEffort: 'persistent' }
+await setPersistent(false)
+assert.equal(selections[2].reasoningEffort, 'low')
+// If the remembered prior effort is no longer advertised, fall back to the model default
+store.set('dsh-persistent-mode:previous-effort:s1', JSON.stringify({ provider: 'p', model: 'm', reasoningEffort: 'removed-effort' }))
+currentSelection = { provider: 'p', model: 'm', reasoningEffort: 'persistent' }
+await setPersistent(false)
+assert.equal(selections[3].reasoningEffort, 'low')
 console.log('ALL CLIENT SMOKE TESTS PASSED')

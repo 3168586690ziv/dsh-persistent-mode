@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Persistent mode",
-    "description": "Adds a \"持久\" (Persistent) reasoning tier to every model. When selected, the agent is brought back to keep working instead of stopping early, and tasks that produced real output (file writes/edits, commands) must pass an adversarial audit round after declaring completion. Pick \"持久\" under reasoning effort in the model menu to turn it on and any other effort to turn it off; the default for new sessions is not changed. No token budget cap is imposed, and the model's highest native reasoning effort is used under the hood. It only spends your current model/plan quota. Read-only checks never count as progress, and auto-continuation pauses after consecutive stops without productive progress to prevent runaway loops."
+    "description": "Adds a \"持久\" (Persistent) reasoning tier to every model. Early stopping is steered back into the same turn; completion claims must include evidence matching actually observed successful productive actions and pass an audit round, and blocked/need_user_input claims also need confirmation. Progress is metadata-first (unknown tools are non-productive by default) with anti-idle stall guard and per-turn continuation/time brakes. Pick 持久 under reasoning effort; picking any other effort turns it off. Defaults for new sessions are not changed; provider plan quotas still apply."
   }
 }

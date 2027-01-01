@@ -4,3 +4,7 @@
       config:
         auditRounds: 1
         stallLimit: 3
+        maxContinuations: 60
+        maxMinutes: 0
+        productiveTools: []
+        readOnlyTools: []
