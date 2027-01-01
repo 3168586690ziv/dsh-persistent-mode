@@ -1,0 +1,51 @@
+{
+  "name": "@local/dsh-persistent-mode",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Persistent mode tier for every DSH model: automatic same-turn continuation, completion audit, and a stall guard.",
+  "engines": {
+    "dsh": "^0.4.0-alpha.2"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-model-selection"
+      ]
+    }
+  },
+  "license": "MIT",
+  "author": "3168586690ziv",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/3168586690ziv/dsh-persistent-mode.git"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "persistent",
+    "agent"
+  ]
+}

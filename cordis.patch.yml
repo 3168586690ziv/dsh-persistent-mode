@@ -1,0 +1,6 @@
+- insert:
+    - id: persistent-mode
+      name: '@local/dsh-persistent-mode'
+      config:
+        auditRounds: 1
+        stallLimit: 3
