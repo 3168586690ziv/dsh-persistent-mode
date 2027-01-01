@@ -109,6 +109,9 @@ assert.equal((await h.llm.prepareCall(selection('p', 'm5', 'persistent'))).confi
 assert.equal('reasoningEffort' in (await h.llm.prepareCall(selection('p', 'm3', 'persistent'))).config, false)
 assert.equal((await h.llm.prepareCall(selection('p', 'm1', 'high'))).config.reasoningEffort, 'high')
 await assert.rejects(() => h.llm.prepareCall(selection('p', 'm1', 'persistent-but-not-real')), /UNSUPPORTED/)
+const hEP = await createHarness({ effortPriority: ["ultra", "high", "low"] })
+assert.equal((await hEP.llm.prepareCall(selection('p', 'm1', 'persistent'))).config.reasoningEffort, 'high') // explicit priority wins over adapter order
+assert.equal((await hEP.llm.prepareCall(selection('p', 'm4', 'persistent'))).config.reasoningEffort, 'ultra')
 
 // --- 2. default model guard: persistent selection never overwrites the stored default ---
 await h.agentDefaultModel.saveSelection(selection('p', 'm1', 'persistent'))
@@ -387,6 +390,50 @@ assert.equal(mainW.steered.length, 1)
 assert.match(mainW.steered[0].content[0].text, /自动续跑/)
 const reaudit = await hW.tools.get("persistent_finish").execute({ status: "completed", summary: "edited more", verification: "tests rerun after edit", evidence: [{ tool: "edit", target: "x.txt", result: "edited" }] }, { agent: mainW.agent })
 assert.equal(reaudit.phase, "audit_required")
+
+// --- 15e. replay parses JSON-string arguments so evidence targets are not empty ---
+const hS = await createHarness({ auditRounds: 1, stallLimit: 3 })
+const stringArgEvents = [
+  { seq: 1, type: "turn/start", time: Date.now(), data: { turn: 1 } },
+  { seq: 2, type: "assistant/message", time: Date.now(), data: {} },
+  { seq: 3, type: "tool/ptc-dispatch", time: Date.now(), data: { name: "write", isError: false, arguments: JSON.stringify({ file_path: "str-args.txt" }), content: [{ type: "text", text: "ok" }] } },
+]
+const sessionS = makeSession("s9", stringArgEvents)
+const mainS = makeAgent("s9", sessionS)
+hS.agents.set("s9", mainS.agent)
+await hS.fireAsync("agent/created", { agent: mainS.agent })
+await hS.fireAsync("agent/turn-stopping", { agent: mainS.agent, turn: 1, signal: { aborted: false } })
+assert.equal(mainS.steered.length, 1)
+assert.match(mainS.steered[0].content[0].text, /自动续跑/)
+const wrongTarget = await hS.tools.get("persistent_finish").execute({ status: "completed", summary: "wrote", verification: "wrote str-args file", evidence: [{ tool: "write", target: "different-name.txt", result: "ok" }] }, { agent: mainS.agent })
+assert.equal(wrongTarget.phase, "evidence-required") // target parsed from JSON string args; wrong target rejected
+const rightTarget = await hS.tools.get("persistent_finish").execute({ status: "completed", summary: "wrote", verification: "wrote str-args file", evidence: [{ tool: "write", target: "str-args.txt", result: "ok" }] }, { agent: mainS.agent })
+assert.equal(rightTarget.phase, "audit_required")
+
+// --- 15f. continuations and turn start time are rebuilt from durable log ---
+const notice = (seq) => ({ seq, type: "user/message", time: Date.now(), data: { id: "n" + seq, source: { kind: "persistent-mode", form: "notice", summary: "持久模式：自动续跑" }, content: [{ type: "text", text: "go on" }] } })
+const hC = await createHarness({ auditRounds: 1, stallLimit: 0, maxContinuations: 2, maxMinutes: 0 })
+const eventsC = [{ seq: 1, type: "turn/start", time: Date.now(), data: { turn: 1 } }, notice(2), notice(3)]
+const sessionC = makeSession("c1", eventsC)
+const mainC = makeAgent("c1", sessionC)
+hC.agents.set("c1", mainC.agent)
+await hC.fireAsync("agent/created", { agent: mainC.agent })
+await hC.fireAsync("agent/turn-stopping", { agent: mainC.agent, turn: 1, signal: { aborted: false } })
+assert.equal(mainC.steered.length, 0) // two prior auto-continues recovered -> cap reached
+const hC2 = await createHarness({ auditRounds: 1, stallLimit: 0, maxContinuations: 2, maxMinutes: 0 })
+const sessionC2 = makeSession("c2", [{ seq: 1, type: "turn/start", time: Date.now(), data: { turn: 1 } }, notice(2)])
+const mainC2 = makeAgent("c2", sessionC2)
+hC2.agents.set("c2", mainC2.agent)
+await hC2.fireAsync("agent/created", { agent: mainC2.agent })
+await hC2.fireAsync("agent/turn-stopping", { agent: mainC2.agent, turn: 1, signal: { aborted: false } })
+assert.equal(mainC2.steered.length, 1) // one prior auto-continue -> still under cap, can steer once more
+const hTime = await createHarness({ auditRounds: 1, stallLimit: 0, maxContinuations: 0, maxMinutes: 1 })
+const sessionTime = makeSession("t2", [{ seq: 1, type: "turn/start", time: Date.now() - 120000, data: { turn: 1 } }])
+const mainTime = makeAgent("t2", sessionTime)
+hTime.agents.set("t2", mainTime.agent)
+await hTime.fireAsync("agent/created", { agent: mainTime.agent })
+await hTime.fireAsync("agent/turn-stopping", { agent: mainTime.agent, turn: 1, signal: { aborted: false } })
+assert.equal(mainTime.steered.length, 0) // turn started 2 minutes ago -> maxMinutes=1 brake applies after reload
 
 // --- 16. rebuild failure fails safe: no auto-continue, completed still audited ---
 const hF = await createHarness({ auditRounds: 1, stallLimit: 3 })

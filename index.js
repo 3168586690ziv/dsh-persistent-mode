@@ -23,7 +23,7 @@ const POLICY_SECTION_ORDER = 550
 const DEFAULT_AUDIT_ROUNDS = 1
 const DEFAULT_STALL_LIMIT = 3
 const DEFAULT_MAX_CONTINUATIONS = 60
-const DEFAULT_MAX_MINUTES = 0
+const DEFAULT_MAX_MINUTES = 120
 
 const PERSISTENT_EFFORT = Object.freeze({
   id: PERSISTENT_EFFORT_ID,
@@ -52,13 +52,17 @@ function isPersistentSelection(selection) {
  * (ascending by convention). Unknown custom effort ids are kept rather than
  * skipped by a hard-coded rank table.
  */
-function pickRealEffort(info) {
+function pickRealEffort(info, effortPriority = []) {
   const efforts = info?.reasoning?.efforts
   if (!Array.isArray(efforts)) return undefined
   const candidates = efforts.filter(e => e !== null && typeof e === 'object'
     && typeof e.id === 'string' && e.id.length > 0
     && e.id !== PERSISTENT_EFFORT_ID && e.id !== 'off' && e.id !== 'none' && e.id !== 'default')
   if (candidates.length === 0) return undefined
+  // Explicit deployment priority (strongest first) overrides adapter order.
+  for (const wanted of effortPriority) {
+    if (candidates.some(candidate => candidate.id === wanted)) return wanted
+  }
   return candidates[candidates.length - 1].id
 }
 
@@ -99,6 +103,7 @@ function withRealEffort(config, effort) {
 
 /** Extract the most meaningful target string from tool arguments for evidence matching. */
 function actionTarget(args) {
+  if (typeof args === 'string') return args.trim().slice(0, 200)
   if (args === null || typeof args !== 'object') return ''
   for (const key of ['file_path', 'path', 'target', 'file', 'command', 'cmd', 'description', 'query', 'url', 'prompt', 'message', 'name']) {
     const value = args[key]
@@ -282,7 +287,15 @@ function foldDurable(state, event, isProgress) {
   switch (event.type) {
     case 'turn/start':
       resetTurn(state, data?.turn)
+      if (typeof event.time === 'number') state.turnStartedAt = event.time
       return
+    case 'user/message': {
+      const source = data?.source
+      if (source !== null && typeof source === 'object' && source.kind === 'persistent-mode' && source.form === 'notice') {
+        state.continuations += 1
+      }
+      return
+    }
     case 'assistant/message':
       state.assistantMessages += 1
       return
@@ -302,7 +315,7 @@ function foldDurable(state, event, isProgress) {
         }
       } else {
         const productive = typeof data.name === 'string' && isProgress(data.name)
-        recordToolResult(state, data.name, data.arguments, data.isError === true, productive)
+        recordToolResult(state, data.name, parseArguments(data.arguments), data.isError === true, productive)
       }
       return
     }
@@ -354,6 +367,7 @@ export async function apply(ctx, config = {}) {
   const maxMinutes = typeof config.maxMinutes === 'number' && Number.isFinite(config.maxMinutes) && config.maxMinutes >= 0 ? config.maxMinutes : DEFAULT_MAX_MINUTES
   const extraProductive = new Set(Array.isArray(config.productiveTools) ? config.productiveTools.filter(name => typeof name === 'string' && name.length > 0) : [])
   const extraReadOnly = new Set(Array.isArray(config.readOnlyTools) ? config.readOnlyTools.filter(name => typeof name === 'string' && name.length > 0) : [])
+  const effortPriority = Array.isArray(config.effortPriority) ? config.effortPriority.filter(id => typeof id === 'string' && id.length > 0) : []
   const states = new Map()
   const rebuilding = new Map()
   const rebuildPromises = new Map()
@@ -526,13 +540,13 @@ export async function apply(ctx, config = {}) {
     const resolveCallConfig = async function (selection, signal) {
       if (!isPersistentSelection(selection)) return originalResolveCallConfig.call(llm, selection, signal)
       const info = await originalResolveModelInfo.call(llm, selection.provider, selection.model, signal)
-      const resolved = await originalResolveCallConfig.call(llm, withRealEffort(selection, pickRealEffort(info)), signal)
+      const resolved = await originalResolveCallConfig.call(llm, withRealEffort(selection, pickRealEffort(info, effortPriority)), signal)
       return { ...resolved, reasoningEffort: PERSISTENT_EFFORT_ID }
     }
     const prepareCall = async function (selection, signal, configure) {
       if (!isPersistentSelection(selection)) return originalPrepareCall.call(llm, selection, signal, configure)
       const info = await originalResolveModelInfo.call(llm, selection.provider, selection.model, signal)
-      return originalPrepareCall.call(llm, withRealEffort(selection, pickRealEffort(info)), signal, configure)
+      return originalPrepareCall.call(llm, withRealEffort(selection, pickRealEffort(info, effortPriority)), signal, configure)
     }
     llm.resolveModelInfo = resolveModelInfo
     llm.resolveCallConfig = resolveCallConfig
@@ -592,6 +606,7 @@ export async function apply(ctx, config = {}) {
     const state = stateFor(agent)
     if (event.type === 'turn/start') {
       resetTurn(state, event.data?.turn)
+      if (typeof event.time === 'number') state.turnStartedAt = event.time
     } else if (event.type === 'assistant/message') {
       state.assistantMessages += 1
     }

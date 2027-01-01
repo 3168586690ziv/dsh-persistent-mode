@@ -11,7 +11,7 @@
 - **确认/自检轮**：有实质产出的 `completed` 需要先过一轮自检复核；`blocked` 与 `need_user_input` 也**不再直接放行**，同样要先经过一轮复核（核实阻塞是否真实 / 是否确实必须由用户决定）后二次申报才接受。同一助手消息内连续申报不能绕过。通过校验后又出现新的实质产出，旧验收自动失效并重新要求自检。
 - **元数据优先的进展判定**：只把**成功且被判定为实质工具**的调用算进展。判定顺序：配置 `readOnlyTools`（非产出）/ `productiveTools`（产出）→ `ToolDefinition` 上的副作用元数据（`mutates` / `sideEffects` / `destructive` / `readOnly` / `readOnlyHint` / `annotations.readOnlyHint` / `annotations.destructiveHint`）→ 内置已知执行类工具（`write`、`edit`、`apply_patch`、`pwsh`、`bash`、`subagent`、`cua` 等）→ **其余未知工具默认非产出**（包括新增的只读 MCP 工具）。失败调用永不算进展。
 - **无进展保护**：连续 `stallLimit`（默认 3）次停止且期间没有任何实质产出时，先发「无进展警告」要求动手或申报完成，再不行就暂停自动续跑。
-- **硬刹车**：每回合自动续跑次数上限 `maxContinuations`（默认 60，`0` 关闭），以及可选的墙钟时间上限 `maxMinutes`（默认 0 关闭）。即使模型每轮做一点鸡毛蒜皮的操作也能被轮次/时间刹车叫停。
+- **硬刹车**：每回合自动续跑次数上限 `maxContinuations`（默认 60，`0` 关闭），以及墙钟时间上限 `maxMinutes`（默认 **120 分钟**，`0` 关闭）。即使模型每轮做一点鸡毛蒜皮的操作也能被轮次/时间刹车叫停。续跑次数与回合开始时间在热重载/恢复时从日志重建（`turn/start` 的 `time` 与 `source.kind="persistent-mode"` 的 notice 消息），不会因重载清零。
 - **不设 token 预算**：不会按 token 数截断；只使用当前模型和套餐自身的额度，另由上面的配置提供轮次/时间保护。
 - **不污染默认档位**：选择「持久」只写入当前会话；不会改动新会话默认模型或默认档位。在面板里关闭持久模式时，会恢复开启前记住的推理档位（按会话存于浏览器 localStorage），记不起来时才回退到该模型默认档位（不再硬编码偏好 `high`）。
 - **状态可恢复**：完成/自检/进展/已观测动作以会话日志为事实来源，重载或恢复时重放当前回合 durable 事件重建状态。重建失败时保守降级：本回合不再自动续跑，且下一次 `completed` 强制要求至少一轮自检。
@@ -28,7 +28,7 @@
 ## 「持久」档位底层做了什么
 
 - 模型目录里为每个模型追加 `persistent`（显示名「持久」）推理档位；
-- 提交请求前，把它映射为该模型**适配器声明顺序中的最后一个真实档位**（DSH 适配器按由低到高声明；不再用写死的 `max > xhigh > high > ultra...` 排名表；未知自定义档位保留；`off`/`none`/`default` 跳过；没有推理档位的模型按提供方默认行为请求）；
+- 提交请求前，把它映射为真实档位：有 `effortPriority` 配置时按该顺序（从强到弱）取第一个模型支持的档位；否则取**适配器声明顺序中的最后一个真实档位**（DSH 适配器约定由低到高；不再用写死的排名表；未知自定义档位保留；`off`/`none`/`default` 跳过；没有推理档位的模型按提供方默认行为请求）；
 - 开启期间每一步注入持久模式准则与完成协议；
 - 回合即将结束时监听 `agent/turn-stopping`，未通过校验就注入续跑提醒；用户取消回合时不触发；
 - 按 `tools/result` 的成功结果与工具定义元数据判定进展、记录已观测动作；实时路径与日志回放共用同一组 helper，避免两套计数漂移；
@@ -42,7 +42,8 @@
 auditRounds: 1          # 需要复核的申报要做几轮确认；0 关闭复核
 stallLimit: 3           # 连续多少次停止没有实质产出后暂停自动续跑；0 关闭
 maxContinuations: 60    # 每回合最多自动续跑多少次；0 表示不限
-maxMinutes: 0           # 每回合墙钟时间上限（分钟）；0 表示不限
+maxMinutes: 120         # 每回合墙钟时间上限（分钟）；0 表示不限
+effortPriority: []      # 可选：持久档位对应的真实档位优先级（从强到弱），覆盖适配器顺序
 productiveTools: []     # 额外视为实质产出的工具名（例如写入型 MCP 工具）
 readOnlyTools: []       # 额外视为非产出的工具名（优先级高于元数据与 productiveTools）
 ```
@@ -55,6 +56,7 @@ readOnlyTools: []       # 额外视为非产出的工具名（优先级高于元
 - **猴补 DSH 内部方法**：插件包装 `llm.resolveModelInfo` / `resolveCallConfig` / `prepareCall` 与 `agentDefaultModel.saveSelection`；若 DSH 大版本改了这些内部接口可能失效（缺方法时会记 warn 跳过而非让调用链崩溃）。还原时只在当前方法仍是本插件包装的情况下恢复；若别的插件后来又在上面包了一层，本插件卸载后会留下一个原样转发的包装层（不破坏调用，但链会变长）。适配版本 DSH 0.4.1-alpha.2。
 - **状态依赖 durable 事件字段**：`turn/start`、`assistant/message`、`tool/call`、`tool/ptc-dispatch`、`tool/result`（含 `isError`、`arguments`）。优先读结构化 `meta.phase`，缺失时回退解析输出 JSON 文本；DSH 事件形状变化时重建可能降级到保守模式。
 - 持久模式不扩大权限；需要审批的动作照常走审批。仍受模型提供方限速/套餐/余额约束。
+- 档位取“适配器列表最后一个”依赖提供方按由弱到强声明；若某适配器顺序不同，用 `effortPriority` 显式指定。
 - 旧回合中历史遗留的 `source.kind="user"` 续跑消息不会追溯折叠。
 
 ## 开发与测试
@@ -82,4 +84,5 @@ npm test
 - 2027-01-02 v1.1.0：无进展计数只认成功的实质 `tools/result`，失败调用不再重置计数或绕过自检。
 - 2027-01-02 v1.2.0：从会话日志重建状态；accepted 后新产出自动失效并要求重新自检。
 - 2027-01-02 v1.3.0：自动续跑改为 `persistent-mode` notice 上下文，修复回合被钉死展开的问题。
+- 2027-01-02 v2.1.0：修复 `actionTarget` 对字符串参数返回空、`tool/ptc-dispatch` 回放未解析 JSON 字符串 arguments 导致 target 丢失的问题（补回放测试）；`maxMinutes` 默认改为 120 分钟并可从日志恢复 `continuations` 与回合开始时间；新增 `effortPriority` 配置；把 `tests/live-e2e-v2.txt` 纳入仓库。
 - 2027-01-02 v2.0.0：元数据优先的进展判定（未知默认非产出 + 可配置覆盖）；`completed` 证据绑定；`blocked` / `need_user_input` 复核轮；每回合续跑次数/时间硬刹车；按适配器顺序选最高档；关闭持久模式恢复开启前原档位；优先读结构化 `meta.phase`；重建失败保守降级；新增 CI 与扩展测试。
