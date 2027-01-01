@@ -93,11 +93,13 @@ const passthrough = await h.llm.prepareCall(selection('p', 'm1', 'high'))
 assert.equal(passthrough.config.reasoningEffort, 'high')
 await assert.rejects(() => h.llm.prepareCall(selection('p', 'm1', 'persistent-but-not-real')), /UNSUPPORTED/)
 
-// --- 2. default model guard strips persistent ---
+// --- 2. default model guard: persistent selection never overwrites the stored default ---
 await h.agentDefaultModel.saveSelection(selection('p', 'm1', 'persistent'))
-assert.deepEqual(h.savedDefaults.at(-1), { provider: 'p', model: 'm1' })
+assert.equal(h.savedDefaults.length, 0)
 await h.agentDefaultModel.saveSelection(selection('p', 'm1', 'high'))
+assert.equal(h.savedDefaults.length, 1)
 assert.deepEqual(h.savedDefaults.at(-1), { provider: 'p', model: 'm1', reasoningEffort: 'high' })
+assert.equal(typeof h.agentDefaultModel.saveSelection, 'function')
 
 // --- 3. policy section is dynamic and includes anti-idle guidance ---
 const section = h.sections.get('persistent-mode:policy')

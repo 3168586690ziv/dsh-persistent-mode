@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Persistent mode tier for every DSH model: automatic same-turn continuation, completion audit, and a stall guard.",
   "engines": {
-    "dsh": "^0.4.0-alpha.2"
+    "dsh": "^0.4.1-alpha.2"
   },
   "exports": {
     ".": "./index.js",
@@ -47,5 +47,8 @@
     "plugin",
     "persistent",
     "agent"
-  ]
+  ],
+  "scripts": {
+    "test": "node tests/host-smoke.mjs && node tests/client-smoke.mjs"
+  }
 }

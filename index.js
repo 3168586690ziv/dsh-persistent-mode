@@ -37,7 +37,7 @@ const NON_PRODUCTIVE_TOOLS = new Set([
   'list_subagent_models', 'list_agents', 'job_list', 'job_output', 'wait_agent',
   'ask_user_question', 'todo', 'todo_list', 'todo_write', 'todo_update',
   'timeline_read', 'timeline_pull', 'timeline_tasks', 'timeline_reply', 'timeline_tree',
-  'present', 'worktree', 'list_worktrees',
+  'present', 'worktree', 'list_worktrees', 'send_message',
 ])
 
 function isPersistentSelection(selection) {
@@ -250,8 +250,10 @@ export function apply(ctx, config = {}) {
     ctx.effect(() => {
       const originalSave = defaultModel.saveSelection
       const saveSelection = async function (selection) {
-        if (!isPersistentSelection(selection)) return originalSave.call(defaultModel, selection)
-        return originalSave.call(defaultModel, withRealEffort(selection, undefined))
+        // Persistent is a per-session override: do not overwrite the stored
+        // default at all (keeps its previous model and reasoning effort intact).
+        if (isPersistentSelection(selection)) return undefined
+        return originalSave.call(defaultModel, selection)
       }
       defaultModel.saveSelection = saveSelection
       return () => {
